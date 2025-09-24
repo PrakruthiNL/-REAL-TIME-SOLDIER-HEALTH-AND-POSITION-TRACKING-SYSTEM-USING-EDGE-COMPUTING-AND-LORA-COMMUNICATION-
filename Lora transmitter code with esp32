@@ -1,0 +1,279 @@
+#include <RadioLib.h>
+#include <HardwareSerial.h>
+#include <Wire.h>
+#include <Adafruit_BMP280.h>
+#include <Adafruit_MLX90614.h>
+#include <TinyGPS++.h>
+
+// ----- LoRa SX1262 -----
+SX1262 lora = new Module(5, 26, 14, -1);
+
+// ----- Radar Sensor -----
+HardwareSerial mmWaveSerial(2);
+#define RADAR_RX 16
+#define RADAR_TX 17
+
+// ----- GPS NEO M6 -----
+TinyGPSPlus gps;
+HardwareSerial gpsSerial(1); 
+#define GPS_RX 4
+#define GPS_TX 2
+
+// ----- ECG Sensor -----
+const int ecgPin = 34;
+const int loPlus = 32;
+const int loMinus = 33;
+int bpm = 0, bpmSmoothed = 0, threshold = 2000;
+bool beatDetected = false;
+int lastValidBPM = -1;
+bool ecgConnected = false;
+unsigned long lastBeatTime = 0;
+
+// ----- Radar -----
+#define MIN_HUMAN_DISTANCE 50
+#define MAX_HUMAN_DISTANCE 500
+#define STATIONARY_THRESHOLD_TIME 5000
+#define MOVEMENT_VARIATION 10
+#define SELF_DETECTION_MARGIN 10
+int selfWearerDistance = -1;
+int lastDetectedDistance = -1;
+unsigned long lastDetectionTime = 0;
+unsigned long lastRadarDataTime = 0;
+String radarStatus = "SH";
+
+// ----- BMP280 -----
+Adafruit_BMP280 bmp;
+float temperature = 0.0;
+float pressure = 0.0;
+
+// ----- MLX90614 -----
+Adafruit_MLX90614 mlx = Adafruit_MLX90614();
+float bodyTemperature = 0.0;
+
+// ----- GPS -----
+String gpsData = "";
+
+// ----- Timing -----
+unsigned long lastSendTime = 0;
+const unsigned long sendInterval = 2000;
+
+// ----- Push Button -----
+#define BUTTON_PIN 25
+bool buttonPreviouslyPressed = false;
+unsigned long lastButtonPressTime = 0;
+const unsigned long debounceDelay = 200;
+
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+  Serial.println(" System Starting");
+
+  pinMode(ecgPin, INPUT);
+  pinMode(loPlus, INPUT);
+  pinMode(loMinus, INPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  Wire.begin(21, 22); 
+  mmWaveSerial.begin(115200, SERIAL_8N1, RADAR_RX, RADAR_TX);
+  gpsSerial.begin(9600, SERIAL_8N1, GPS_RX, GPS_TX);
+
+  delay(3000);
+  calibrateSelfWearer();
+
+  if (!bmp.begin(0x76)) {
+    Serial.println(" BMP280 not detected");
+    while (true);
+  }
+
+  if (!mlx.begin()) {
+    Serial.println("MLX90614 not detected");
+    while (true);
+  }
+
+  int state = lora.begin(868.0);
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print("LoRa init failed, code: ");
+    Serial.println(state);
+    while (true);
+  }
+
+  lora.setOutputPower(14);
+  Serial.println(" All Systems Initialized");
+}
+
+void loop() {
+  handleECG();
+  handleRadar();
+  readBMP280();
+  readMLX90614();
+  handleGPS();
+
+  if (millis() - lastSendTime >= sendInterval) {
+    lastSendTime = millis();
+    sendAllData();
+  }
+
+  handleButton();
+}
+
+void handleButton() {
+  bool buttonPressed = digitalRead(BUTTON_PIN) == LOW;
+  unsigned long currentTime = millis();
+
+  if (buttonPressed && !buttonPreviouslyPressed && (currentTime - lastButtonPressTime > debounceDelay)) {
+    lastButtonPressTime = currentTime;
+    buttonPreviouslyPressed = true;
+    Serial.println("Alert Button Pressed");
+    sendAlertMessage();
+  } else if (!buttonPressed) {
+    buttonPreviouslyPressed = false;
+  }
+}
+
+void handleECG() {
+  if (digitalRead(loPlus) == HIGH || digitalRead(loMinus) == HIGH) {
+    if (ecgConnected) {
+      Serial.println("⚠ ECG disconnected");
+      ecgConnected = false;
+    }
+    lastValidBPM = -1;
+    return;
+  }
+
+  ecgConnected = true;
+  int ecgValue = analogRead(ecgPin);
+  unsigned long currentTime = millis();
+
+  if (ecgValue > threshold && !beatDetected) {
+    beatDetected = true;
+    unsigned long timeDiff = currentTime - lastBeatTime;
+
+    if (timeDiff > 300 && timeDiff < 2000) {
+      bpm = 60000 / timeDiff;
+      bpmSmoothed = (bpmSmoothed * 3 + bpm) / 4;
+
+      if (bpmSmoothed >= 60 && bpmSmoothed <= 100) {
+        lastValidBPM = bpmSmoothed;
+      } else {
+        lastValidBPM = -1;
+      }
+    }
+    lastBeatTime = currentTime;
+  }
+
+  if (ecgValue < threshold - 50) {
+    beatDetected = false;
+  }
+}
+
+void handleRadar() {
+  unsigned long currentTime = millis();
+
+  if (mmWaveSerial.available()) {
+    String data = mmWaveSerial.readStringUntil('\n');
+    data.trim();
+
+    if (data.startsWith("Range ")) {
+      int rangeValue = data.substring(6).toInt();
+      lastRadarDataTime = currentTime;
+
+      if (rangeValue <= selfWearerDistance + SELF_DETECTION_MARGIN || rangeValue <= MIN_HUMAN_DISTANCE) return;
+
+      if (rangeValue > MIN_HUMAN_DISTANCE && rangeValue <= MAX_HUMAN_DISTANCE) {
+        if (lastDetectedDistance != -1 &&
+            abs(rangeValue - lastDetectedDistance) > MOVEMENT_VARIATION) {
+          radarStatus = "MH";
+          lastDetectionTime = currentTime;
+        } else if (currentTime - lastDetectionTime > STATIONARY_THRESHOLD_TIME) {
+          radarStatus = "SH";
+        }
+        lastDetectedDistance = rangeValue;
+      }
+    }
+  }
+}
+
+void readBMP280() {
+  temperature = bmp.readTemperature();
+  pressure = bmp.readPressure() / 100.0;
+}
+
+void readMLX90614() {
+  bodyTemperature = mlx.readObjectTempC();
+}
+
+void handleGPS() {
+  while (gpsSerial.available()) {
+    gps.encode(gpsSerial.read());
+    if (gps.location.isUpdated()) {
+      gpsData = "LT:" + String(gps.location.lat(), 6) + ",LG:" + String(gps.location.lng(), 6);
+    }
+  }
+}
+
+void sendAllData() {
+  String message = radarStatus;
+
+  if (ecgConnected && lastValidBPM != -1) {
+    message += ",H:" + String(lastValidBPM);
+  } else {
+    message += ",H:-";
+  }
+
+  message += ",T:" + String(temperature, 1);
+  message += ",P:" + String(pressure, 1);
+  message += ",B:" + String(bodyTemperature, 1);
+
+  if (gpsData != "") {
+    message += "," + gpsData;
+  }
+
+  Serial.println(" Sending: " + message);
+  int tx = lora.transmit(message);
+  if (tx == RADIOLIB_ERR_NONE) {
+    Serial.println(" Message sent");
+  } else {
+    Serial.print(" Failed to send: ");
+    Serial.println(tx);
+  }
+}
+
+void sendAlertMessage() {
+  String alert = "alert";
+  Serial.println(" Sending Alert: " + alert);
+  int tx = lora.transmit(alert);
+  if (tx == RADIOLIB_ERR_NONE) {
+    Serial.println("Alert sent successfully");
+  } else {
+    Serial.print(" Alert failed: ");
+    Serial.println(tx);
+  }
+}
+
+void calibrateSelfWearer() {
+  int totalDistance = 0, readings = 0;
+  Serial.println(" Calibrating...");
+
+  unsigned long start = millis();
+  while (millis() - start < 5000) {
+    if (mmWaveSerial.available()) {
+      String data = mmWaveSerial.readStringUntil('\n');
+      data.trim();
+      if (data.startsWith("Range ")) {
+        int rangeValue = data.substring(6).toInt();
+        totalDistance += rangeValue;
+        readings++;
+        Serial.println(" " + String(rangeValue));
+      }
+    }
+    delay(200);
+  }
+
+  if (readings > 0) {
+    selfWearerDistance = totalDistance / readings;
+    Serial.print("Calibrated: ");
+    Serial.println(selfWearerDistance);
+  } else {
+    Serial.println(" Calibration failed");
+  }
+}
