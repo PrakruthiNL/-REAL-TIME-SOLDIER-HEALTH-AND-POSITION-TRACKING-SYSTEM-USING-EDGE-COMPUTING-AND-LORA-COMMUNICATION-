@@ -1,0 +1,103 @@
+#include <RadioLib.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// LoRa SX1262 pins: NSS, DIO1, RESET, BUSY
+SX1262 lora = new Module(5, 26, 14, -1);
+
+// LCD config: address, columns, rows
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// LED and buzzer pins
+const int ledPin = 2;
+const int buzzerPin = 25;  // Passive buzzer
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("LoRa + LCD Receiver");
+
+  // LED & Buzzer setup
+  pinMode(ledPin, OUTPUT);
+  pinMode(buzzerPin, OUTPUT);
+  digitalWrite(ledPin, LOW);
+  digitalWrite(buzzerPin, LOW);
+
+  // LCD init
+  Wire.begin(21, 22);
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("LoRa Receiver");
+  lcd.setCursor(0, 1);
+  lcd.print("Initializing...");
+
+  // LoRa init
+  int state = lora.begin(868.0);
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print("LoRa init failed. Code: ");
+    Serial.println(state);
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("LoRa Init Fail");
+    lcd.setCursor(0, 1);
+    lcd.print("Code: ");
+    lcd.print(state);
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  Serial.println("LoRa Ready!");
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("LoRa Ready!");
+  delay(2000);
+  lcd.clear();
+
+  // Start listening
+  lora.startReceive();
+}
+
+void loop() {
+  static String receivedMsg;
+  int state = lora.readData(receivedMsg);
+
+  if (state == RADIOLIB_ERR_NONE) {
+    Serial.print("📥 Received: ");
+    Serial.println(receivedMsg);
+
+    // Display message on LCD
+    lcd.clear();
+    if (receivedMsg.length() <= 16) {
+      lcd.setCursor(0, 0);
+      lcd.print(receivedMsg);
+    } else {
+      lcd.setCursor(0, 0);
+      lcd.print(receivedMsg.substring(0, 16));
+      lcd.setCursor(0, 1);
+      lcd.print(receivedMsg.substring(16, 32));
+    }
+
+    // LED ON to show message received
+    digitalWrite(ledPin, HIGH);
+
+    // 🛎 Passive Buzzer beep logic
+    if (receivedMsg.equalsIgnoreCase("alert")) {
+      for (int i = 0; i < 5; i++) {
+        tone(buzzerPin, 2000);   // 2000 Hz beep
+        delay(1000);             // Beep for 1 second
+        noTone(buzzerPin);       // Stop beep
+        delay(1000);             // Pause for 1 second
+      }
+    } else {
+      noTone(buzzerPin);         // Ensure buzzer is off
+    }
+
+    // Listen again
+    lora.startReceive();
+  }
+
+  yield();
+}
